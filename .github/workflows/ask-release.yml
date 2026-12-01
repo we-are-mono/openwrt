@@ -121,8 +121,8 @@ jobs:
           cd "$MONO_CI_TREE"
           notes="$RUNNER_TEMP/RELEASE_NOTES.md"
           scripts/mono-release-notes.sh "$notes"
-          gh release delete "draft-$ASK_TAG" --yes >/dev/null 2>&1 || true
-          url=$(gh release create "draft-$ASK_TAG" --draft --target mono \
+          gh release delete -R "$GITHUB_REPOSITORY" "draft-$ASK_TAG" --yes >/dev/null 2>&1 || true
+          url=$(gh release create -R "$GITHUB_REPOSITORY" "draft-$ASK_TAG" --draft --target mono \
                   --title "DRAFT notes for $ASK_TAG (edit, then approve the run)" \
                   --notes-file "$notes")
           { echo '### Draft release notes'; echo "Edit before approving: $url"; echo
@@ -167,7 +167,7 @@ jobs:
           cd "$MONO_CI_TREE"
           set -a; . "$MONO_CI_ENV"; set +a
           notes=$(mktemp)
-          gh release view "draft-$ASK_TAG" --json body -q .body > "$notes"
+          gh release view -R "$GITHUB_REPOSITORY" "draft-$ASK_TAG" --json body -q .body > "$notes"
           [ -s "$notes" ] || { echo "::error::draft-$ASK_TAG has no notes"; exit 1; }
           exec 9>/tmp/mono-update.lock; flock 9
           # Stage only (no key in its env), so the reviewed notes go in before signing.
@@ -187,7 +187,7 @@ jobs:
         run: |
           set -euo pipefail
           cd "$MONO_CI_TREE"
-          gh release delete "draft-$ASK_TAG" --yes || true
+          gh release delete -R "$GITHUB_REPOSITORY" "draft-$ASK_TAG" --yes || true
           git push --quiet mono --delete "ask-release/$ASK_TAG" || true
           set -a; . "$MONO_CI_ENV"; set +a
           [ -z "${NTFY_URL:-}" ] || curl -fsS -m 15 -H "Title: Mono shipped $RELTAG" \
