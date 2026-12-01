@@ -28,14 +28,30 @@ Offload entry points (include/net/wg_fastpath.h):
   several CPUs at once: the timers take their turn by cmpxchg, and the
   seal does not refuse the receive CPU once every CPU receives.
 - nf_flow_offload_ip_raw() makes the flowtable's forward decision on a
-  raw IPv4 buffer; nf_flow_table_ingress() finds a device's flowtable.
+  raw IPv4 buffer; nf_flow_table_ingress() finds the flowtable a
+  device's packets meet first, none while a generic XDP program, tc or
+  an earlier netdev chain runs ahead of its hook, which the raw forward
+  would skip; nf_flow_table_ingress_chains() says whether a netdev chain
+  hooks a device's ingress beside its flowtables.
 - wg_fastpath_seal() and wg_fastpath_open() take no peer reference:
   each runs in one RCU read section, which a peer's removal waits for
   once it has set is_dead. They run ChaCha20-Poly1305 in one NEON
   section a message, the Poly1305 key from the first five-block ChaCha
   call, and in none at 128 bytes or less (ACKs); arm64 exports
   chacha_4block_xor_neon and a poly1305_blocks_arm64() wrapper for it.
-  A boot self-test against the library guards it.
+  A boot self-test runs the NEON and the general-register branch
+  against the library at every length; one it could not run is
+  never taken. Neither leaves key, keystream or tag on the stack.
+- The seal's header template holds its device with no NETDEV_UNREGISTER
+  release, so the caller's can_tx admits only devices never unregistered.
+- wg_fastpath_seal() asks its caller of every packet, with the outer
+  header the template writes -- devices, pair, mark -- whether it may
+  send it (may_send): the ordinary send's output and postrouting hooks
+  are not on the caller's path. A cookie per template is the caller's.
+- wg_fastpath_owns() says whether a datagram's tuple is one a live peer
+  sends from to the device's listen port, so a caller steering such
+  datagrams to wg_fastpath_receive() stops once the port, the peer or
+  its endpoint moves; it walks the public-key hash under RCU.
 ---
  arch/arm64/crypto/chacha-neon-glue.c  |   3 +
  arch/arm64/crypto/poly1305-glue.c     |  14 +
@@ -43,7 +59,7 @@ Offload entry points (include/net/wg_fastpath.h):
  drivers/net/wireguard/allowedips.c    |  35 ++
  drivers/net/wireguard/allowedips.h    |   5 +
  drivers/net/wireguard/device.c        |   8 +
- drivers/net/wireguard/fastpath.c      | 600 ++++++++++++++++++++++++++
+ drivers/net/wireguard/fastpath.c      | 711 ++++++++++++++++++++++++++
  drivers/net/wireguard/main.c          |   1 +
  drivers/net/wireguard/netlink.c       |   6 +-
  drivers/net/wireguard/peer.c          |  18 +-
@@ -51,15 +67,15 @@ Offload entry points (include/net/wg_fastpath.h):
  drivers/net/wireguard/peerlookup.c    |  20 +
  drivers/net/wireguard/peerlookup.h    |   4 +
  drivers/net/wireguard/queueing.h      |  40 +-
- drivers/net/wireguard/receive.c       |  52 ++-
- drivers/net/wireguard/send.c          |  52 ++-
+ drivers/net/wireguard/receive.c       |  52 +-
+ drivers/net/wireguard/send.c          |  52 +-
  drivers/net/wireguard/socket.c        |   4 +-
  include/crypto/poly1305.h             |   3 +
- include/net/netfilter/nf_flow_table.h |  17 +
- include/net/wg_fastpath.h             |  59 +++
- net/netfilter/nf_flow_table_inet.c    |  18 +
- net/netfilter/nf_flow_table_ip.c      |  99 +++++
- 22 files changed, 1067 insertions(+), 26 deletions(-)
+ include/net/netfilter/nf_flow_table.h |  22 +
+ include/net/wg_fastpath.h             |  91 ++++
+ net/netfilter/nf_flow_table_inet.c    |  54 ++
+ net/netfilter/nf_flow_table_ip.c      |  99 ++++
+ 22 files changed, 1251 insertions(+), 26 deletions(-)
  create mode 100644 drivers/net/wireguard/fastpath.c
  create mode 100644 include/net/wg_fastpath.h
 
@@ -202,10 +218,10 @@ index 055ea38771568..8610fa9ce7c3e 100644
  	.ndo_stop		= wg_stop,
 diff --git a/drivers/net/wireguard/fastpath.c b/drivers/net/wireguard/fastpath.c
 new file mode 100644
-index 0000000000000..ed7b2fdc8a522
+index 0000000000000..ae98ee4e19123
 --- /dev/null
 +++ b/drivers/net/wireguard/fastpath.c
-@@ -0,0 +1,600 @@
+@@ -0,0 +1,711 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Seal a forwarded IPv4 packet for its peer in place, in the buffer a NIC
@@ -257,8 +273,28 @@ index 0000000000000..ed7b2fdc8a522
 + * ones run ChaCha and Poly1305 on general registers and open none. */
 +#define WG_FP_NEON_MIN 128
 +
-+/* Set once wg_fastpath_init()'s self-test has matched the library. */
++/* Set once wg_fastpath_init()'s self-test has matched the library: the
++ * general-register branch, and the NEON one where the self-test could run
++ * it. A branch it did not run is never taken. */
 +static bool wg_fp_aead_ready __read_mostly;
++static bool wg_fp_neon_ready __read_mostly;
++
++/* XOR @len bytes at @data with ChaCha20's keystream on general registers, as
++ * the library's generic fallback does. */
++static void wg_fp_chacha_generic(u32 *state, u8 *data, unsigned int len)
++{
++	u8 stream[CHACHA_BLOCK_SIZE] __aligned(sizeof(long));
++	unsigned int n;
++
++	while (len) {
++		n = min(len, CHACHA_BLOCK_SIZE);
++		chacha_block_generic(state, stream, 20);
++		crypto_xor(data, stream, n);
++		data += n;
++		len -= n;
++	}
++	memzero_explicit(stream, sizeof(stream));
++}
 +
 +/* XOR @len bytes at @data with the keystream from block 1 on: @ks holds
 + * blocks 1 to 4 after a NEON start, @state the rest. */
@@ -267,7 +303,7 @@ index 0000000000000..ed7b2fdc8a522
 +	unsigned int n;
 +
 +	if (!neon) {
-+		chacha_crypt_generic(state, data, data, len, 20);
++		wg_fp_chacha_generic(state, data, len);
 +		return;
 +	}
 +	n = min(len, 4 * CHACHA_BLOCK_SIZE);
@@ -283,7 +319,7 @@ index 0000000000000..ed7b2fdc8a522
 +		len -= n;
 +	}
 +	if (len)
-+		chacha_crypt_generic(state, data, data, len, 20);
++		wg_fp_chacha_generic(state, data, len);
 +}
 +
 +/*
@@ -293,14 +329,17 @@ index 0000000000000..ed7b2fdc8a522
 + * block taken from the first five-block ChaCha call rather than a scalar
 + * one of its own, and no NEON section for short messages. @len is the
 + * plaintext's; the tag follows it. Opening checks the tag before a byte is
-+ * written. Returns false only for a bad tag.
++ * written. Returns false only for a bad tag. On NEON when @neon, which the
++ * caller has seen is usable; else on general registers. Nothing of the key,
++ * the keystream or a tag is left on the stack: the tag computed to check a
++ * forged one is that forgery's valid tag.
 + */
-+static bool wg_fp_aead(u8 *data, unsigned int len, u64 nonce,
-+		       const u8 key[CHACHA20POLY1305_KEY_SIZE], bool seal)
++static bool wg_fp_aead_branch(u8 *data, unsigned int len, u64 nonce,
++			      const u8 key[CHACHA20POLY1305_KEY_SIZE], bool seal,
++			      bool neon)
 +{
 +	const u8 *zero = page_address(ZERO_PAGE(0));
 +	const unsigned int full = round_down(len, POLY1305_BLOCK_SIZE);
-+	const bool neon = len > WG_FP_NEON_MIN && crypto_simd_usable();
 +	__le64 lens[2] = { 0, cpu_to_le64(len) }, iv[2] = { 0, cpu_to_le64(nonce) };
 +	u8 ks[5 * CHACHA_BLOCK_SIZE], tail[POLY1305_BLOCK_SIZE], mac[POLY1305_DIGEST_SIZE];
 +	u32 state[CHACHA_STATE_WORDS], k[CHACHA_KEY_SIZE / sizeof(u32)];
@@ -317,7 +356,7 @@ index 0000000000000..ed7b2fdc8a522
 +		chacha_4block_xor_neon(state, ks, zero, 20, sizeof(ks));
 +		state[12] += 5;
 +	} else {
-+		chacha_crypt_generic(state, ks, zero, CHACHA_BLOCK_SIZE, 20);
++		chacha_block_generic(state, ks, 20);
 +	}
 +	poly1305_init_arch(&poly, ks);
 +	if (seal)
@@ -339,13 +378,54 @@ index 0000000000000..ed7b2fdc8a522
 +	if (neon)
 +		kernel_neon_end();
 +	memzero_explicit(ks, sizeof(ks));
++	memzero_explicit(tail, sizeof(tail));
++	memzero_explicit(mac, sizeof(mac));
 +	memzero_explicit(state, sizeof(state));
 +	memzero_explicit(k, sizeof(k));
 +	return ok;
 +}
 +
-+/* Every branch of wg_fp_aead() against the library, both ways, and a forged
-+ * tag; the fast path keeps the library's calls unless it all matches. */
++/* NEON for a message longer than WG_FP_NEON_MIN where it is usable, once the
++ * self-test has run that branch; general registers otherwise -- in a hard
++ * interrupt or with interrupts off, a message of any length. */
++static bool wg_fp_aead(u8 *data, unsigned int len, u64 nonce,
++		       const u8 key[CHACHA20POLY1305_KEY_SIZE], bool seal)
++{
++	return wg_fp_aead_branch(data, len, nonce, key, seal,
++				 len > WG_FP_NEON_MIN && wg_fp_neon_ready &&
++				 crypto_simd_usable());
++}
++
++/* One message of @len through one branch against the library, both ways,
++ * and a forged tag, which is refused and leaves the ciphertext as it was. */
++static bool __init wg_fp_aead_test(u8 *a, u8 *b, u8 *c, unsigned int len,
++				   unsigned int forge, bool neon)
++{
++	u8 key[CHACHA20POLY1305_KEY_SIZE];
++	u64 nonce = get_random_u64();
++	bool ok;
++
++	get_random_bytes(key, sizeof(key));
++	get_random_bytes(a, len);
++	memcpy(b, a, len);
++	memcpy(c, a, len);
++	chacha20poly1305_encrypt(a, a, len, NULL, 0, nonce, key);
++	ok = wg_fp_aead_branch(b, len, nonce, key, true, neon) &&
++	     !memcmp(a, b, len + POLY1305_DIGEST_SIZE) &&
++	     wg_fp_aead_branch(b, len, nonce, key, false, neon) && !memcmp(b, c, len);
++	a[len + forge % POLY1305_DIGEST_SIZE] ^= 1;
++	memcpy(b, a, len + POLY1305_DIGEST_SIZE);
++	ok = ok && !wg_fp_aead_branch(b, len, nonce, key, false, neon) &&
++	     !memcmp(a, b, len + POLY1305_DIGEST_SIZE);
++	memzero_explicit(key, sizeof(key));
++	return ok;
++}
++
++/* Both branches of wg_fp_aead() at every length, each against the library:
++ * general registers run any message where NEON is unusable, so the length
++ * that picks a branch does not pick what is tested. NEON is tested where
++ * this runs with it usable, process context at boot; the fast path keeps
++ * the library's calls unless everything tested matches. */
 +void __init wg_fastpath_init(void)
 +{
 +	static const u16 lens[] __initconst = {
@@ -353,45 +433,32 @@ index 0000000000000..ed7b2fdc8a522
 +		257, 300, 319, 320, 321, 383, 384, 385, 447, 448, 449, 576, 577,
 +		1280, 1419, 1420, 1424, 1500, 8960, 9000,
 +	};
-+	u8 key[CHACHA20POLY1305_KEY_SIZE], *a, *b, *c;
 +	const unsigned int max = 9000 + POLY1305_DIGEST_SIZE;
-+	unsigned int i, len;
++	const bool neon = crypto_simd_usable();
++	unsigned int i;
 +	bool ok = true;
-+	u64 nonce;
++	u8 *a, *b, *c;
 +
 +	if (!cpu_have_named_feature(ASIMD))
 +		return;
 +	a = kmalloc(max, GFP_KERNEL);
 +	b = kmalloc(max, GFP_KERNEL);
 +	c = kmalloc(max, GFP_KERNEL);
-+	for (i = 0; ok && a && b && c && i < ARRAY_SIZE(lens); i++) {
-+		len = lens[i];
-+		get_random_bytes(key, sizeof(key));
-+		nonce = get_random_u64();
-+		get_random_bytes(a, len);
-+		memcpy(b, a, len);
-+		memcpy(c, a, len);
-+		chacha20poly1305_encrypt(a, a, len, NULL, 0, nonce, key);
-+		ok = wg_fp_aead(b, len, nonce, key, true) &&
-+		     !memcmp(a, b, len + POLY1305_DIGEST_SIZE) &&
-+		     wg_fp_aead(b, len, nonce, key, false) && !memcmp(b, c, len);
-+		/* A forged tag is refused and leaves the ciphertext as it was. */
-+		a[len + i % POLY1305_DIGEST_SIZE] ^= 1;
-+		memcpy(b, a, len + POLY1305_DIGEST_SIZE);
-+		ok = ok && !wg_fp_aead(b, len, nonce, key, false) &&
-+		     !memcmp(a, b, len + POLY1305_DIGEST_SIZE);
-+	}
++	for (i = 0; ok && a && b && c && i < ARRAY_SIZE(lens); i++)
++		ok = wg_fp_aead_test(a, b, c, lens[i], i, false) &&
++		     (!neon || wg_fp_aead_test(a, b, c, lens[i], i, true));
 +	/* A mismatch warns, as a failed crypto self-test does (alg_test()). */
-+	if (ok && a && b && c)
++	if (ok && a && b && c) {
++		wg_fp_neon_ready = neon;
 +		wg_fp_aead_ready = true;
-+	else if (!ok)
++	} else if (!ok) {
 +		WARN(1, "wireguard: fast path AEAD self-test failed; using the library's\n");
-+	else
++	} else {
 +		pr_err("wireguard: fast path AEAD self-test could not allocate; using the library's\n");
++	}
 +	kfree(a);
 +	kfree(b);
 +	kfree(c);
-+	memzero_explicit(key, sizeof(key));
 +}
 +#else
 +#define wg_fp_aead_ready false
@@ -425,6 +492,10 @@ index 0000000000000..ed7b2fdc8a522
 +	struct net_device *dev;
 +	unsigned long expires;
 +	atomic_t id;
++	/* The packet hdr is the outer header of, as the caller judges it, and
++	 * the caller's own word for it. */
++	struct wg_fastpath_outer outer;
++	unsigned long cookie;
 +	u8 hdr[WG_FP_HLEN];
 +};
 +
@@ -448,6 +519,10 @@ index 0000000000000..ed7b2fdc8a522
 +
 +/* The outer Ethernet, IPv4 and UDP header send4() would put on a packet now,
 + * for a device @can_tx accepts only. Called under rcu_read_lock_bh().
++ * The template holds that device with dev_hold(), which only its rebuild or
++ * the peer's free puts back, nothing on NETDEV_UNREGISTER: @can_tx must
++ * accept only devices that are never unregistered (cdx's load-once DPAA
++ * ports), or unregistering one waits on the template.
 + * ponytail: rebuilt once a second, so a roamed endpoint or a moved neighbour
 + * is followed within a second; compare per packet if that is too slow. */
 +static struct wg_fastpath_tmpl *wg_fp_build(struct wg_peer *peer,
@@ -508,6 +583,15 @@ index 0000000000000..ed7b2fdc8a522
 +	udp = (struct udphdr *)(ip + 1);
 +	udp->source = fl.fl4_sport;
 +	udp->dest = fl.fl4_dport;
++	t->outer = (struct wg_fastpath_outer){
++		.wg_dev = wg->dev,
++		.dev = dev,
++		.saddr = fl.saddr,
++		.daddr = fl.daddr,
++		.sport = fl.fl4_sport,
++		.dport = fl.fl4_dport,
++		.mark = fl.flowi4_mark,
++	};
 +	dev_hold(dev);
 +	t->dev = dev;
 +out:
@@ -543,19 +627,24 @@ index 0000000000000..ed7b2fdc8a522
 + * route and neighbour in it are followed once a second, but whether the
 + * caller can transmit on its device is asked of every packet: a hardware
 + * qdisc can take the port at any moment, and the queues the caller sends
-+ * on are not served from then on. */
++ * on are not served from then on. So is whether it may send the packet
++ * the header makes: a rule at output or postrouting, which the ordinary
++ * send would cross, can come at any moment too. */
 +static struct wg_fastpath_tmpl *wg_fp_tmpl(struct wg_peer *peer,
-+					   wg_fastpath_can_tx_t can_tx)
++					   wg_fastpath_can_tx_t can_tx,
++					   wg_fastpath_may_send_t may_send)
 +{
 +	struct wg_fastpath_tmpl *t = wg_fp_tmpl_fresh(peer, can_tx);
 +
-+	return t && t->dev && can_tx(t->dev) ? t : NULL;
++	return t && t->dev && can_tx(t->dev) && may_send(&t->outer, &t->cookie) ?
++	       t : NULL;
 +}
 +
 +/**
 + * wg_fastpath_seal - encrypt a forwarded packet for its peer in place
 + * @wg_dev: the WireGuard device the packet was routed to
 + * @can_tx: whether the caller can transmit on a device
++ * @may_send: whether the caller may send the outer packet a header makes
 + * @buf: the buffer
 + * @off: offset of the received Ethernet frame in @buf
 + * @len: length of that frame
@@ -569,7 +658,8 @@ index 0000000000000..ed7b2fdc8a522
 + * the frame on another one.
 + */
 +int wg_fastpath_seal(struct net_device *wg_dev, wg_fastpath_can_tx_t can_tx,
-+		     u8 *buf, unsigned int off, unsigned int len, unsigned int size,
++		     wg_fastpath_may_send_t may_send, u8 *buf, unsigned int off,
++		     unsigned int len, unsigned int size,
 +		     struct wg_fastpath_tx *tx)
 +{
 +	const unsigned int hlen = WG_FP_HLEN + sizeof(struct message_data);
@@ -622,7 +712,7 @@ index 0000000000000..ed7b2fdc8a522
 +	if (unlikely(!kp || !READ_ONCE(kp->sending.is_valid) ||
 +		     wg_birthdate_has_expired(kp->sending.birthdate, REJECT_AFTER_TIME)))
 +		goto out;
-+	t = wg_fp_tmpl(peer, can_tx);
++	t = wg_fp_tmpl(peer, can_tx, may_send);
 +	if (unlikely(!t))
 +		goto out;
 +	ctr = atomic64_inc_return(&kp->sending_counter) - 1;
@@ -689,6 +779,43 @@ index 0000000000000..ed7b2fdc8a522
 +	wg_packet_receive(netdev_priv(wg_dev), skb);
 +}
 +EXPORT_SYMBOL_GPL(wg_fastpath_receive);
++
++/* The peers are walked by the public-key hash, whose buckets RCU protects, as
++ * the peer list is not; a peer being removed is marked dead first. */
++bool wg_fastpath_owns(struct net_device *wg_dev, __be32 local, __be16 lport,
++		      __be32 remote, __be16 rport)
++{
++	struct wg_device *wg = netdev_priv(wg_dev);
++	struct pubkey_hashtable *table = wg->peer_hashtable;
++	struct wg_peer *peer;
++	struct sock *sock;
++	bool owns = false;
++	unsigned int b;
++
++	rcu_read_lock_bh();
++	sock = rcu_dereference_bh(wg->sock4);
++	if (!sock || inet_sk(sock)->inet_sport != lport)
++		goto out;
++	for (b = 0; b < HASH_SIZE(table->hashtable) && !owns; b++) {
++		hlist_for_each_entry_rcu_bh(peer, &table->hashtable[b], pubkey_hash) {
++			if (READ_ONCE(peer->is_dead))
++				continue;
++			read_lock_bh(&peer->endpoint_lock);
++			owns = peer->endpoint.addr.sa_family == AF_INET &&
++			       peer->endpoint.addr4.sin_addr.s_addr == remote &&
++			       peer->endpoint.addr4.sin_port == rport &&
++			       (!peer->endpoint.src4.s_addr ||
++				peer->endpoint.src4.s_addr == local);
++			read_unlock_bh(&peer->endpoint_lock);
++			if (owns)
++				break;
++		}
++	}
++out:
++	rcu_read_unlock_bh();
++	return owns;
++}
++EXPORT_SYMBOL_GPL(wg_fastpath_owns);
 +
 +int wg_fastpath_open(struct net_device *wg_dev, const struct iphdr *oip,
 +		     const struct udphdr *oudp, int iif, u8 *msg,
@@ -1284,10 +1411,10 @@ index 090692ec3bc73..628b1e04d0143 100644
  
  static inline void poly1305_final(struct poly1305_desc_ctx *desc, u8 *digest)
 diff --git a/include/net/netfilter/nf_flow_table.h b/include/net/netfilter/nf_flow_table.h
-index fcd87d204ab9b..4a1ef779c2e3c 100644
+index fcd87d204ab9b..aa1044bd76f1b 100644
 --- a/include/net/netfilter/nf_flow_table.h
 +++ b/include/net/netfilter/nf_flow_table.h
-@@ -467,6 +467,23 @@ unsigned int nf_flow_offload_ip_hook(void *priv, struct sk_buff *skb,
+@@ -467,6 +467,28 @@ unsigned int nf_flow_offload_ip_hook(void *priv, struct sk_buff *skb,
  unsigned int nf_flow_offload_ipv6_hook(void *priv, struct sk_buff *skb,
  				       const struct nf_hook_state *state);
  
@@ -1305,18 +1432,23 @@ index fcd87d204ab9b..4a1ef779c2e3c 100644
 +			   unsigned int len,
 +			   bool (*can_xmit)(const struct net_device *dev),
 +			   struct nf_flow_raw_xmit *xmit);
-+/* The flowtable hooked on @dev's ingress, if any; under rcu_read_lock(). */
++/* The flowtable a packet @dev receives meets first, if nothing runs ahead of
++ * its hook in software (generic XDP, tc, an earlier netdev chain); under
++ * rcu_read_lock(). */
 +struct nf_flowtable *nf_flow_table_ingress(const struct net_device *dev);
++/* Whether a netdev chain, any hook but a flowtable's, hooks @dev's ingress;
++ * under rcu_read_lock(). */
++bool nf_flow_table_ingress_chains(const struct net_device *dev);
 +
  #if (IS_BUILTIN(CONFIG_NF_FLOW_TABLE) && IS_ENABLED(CONFIG_DEBUG_INFO_BTF)) || \
      (IS_MODULE(CONFIG_NF_FLOW_TABLE) && IS_ENABLED(CONFIG_DEBUG_INFO_BTF_MODULES))
  extern int nf_flow_register_bpf(void);
 diff --git a/include/net/wg_fastpath.h b/include/net/wg_fastpath.h
 new file mode 100644
-index 0000000000000..6ea1c98651d70
+index 0000000000000..4c2f937ad44b5
 --- /dev/null
 +++ b/include/net/wg_fastpath.h
-@@ -0,0 +1,59 @@
+@@ -0,0 +1,91 @@
 +/* SPDX-License-Identifier: GPL-2.0 */
 +#ifndef _NET_WG_FASTPATH_H
 +#define _NET_WG_FASTPATH_H
@@ -1338,11 +1470,33 @@ index 0000000000000..6ea1c98651d70
 +};
 +
 +/* Whether the caller can transmit a sealed frame on @dev now; called in
-+ * softirq, for every packet sealed. */
++ * softirq, for every packet sealed. True only for a device that is never
++ * unregistered: the seal holds it without a NETDEV_UNREGISTER release. */
 +typedef bool (*wg_fastpath_can_tx_t)(const struct net_device *dev);
 +
++/* The outer packet a seal would send, as the ordinary send would hand it to
++ * ip_local_out(): from @wg_dev, out of @dev, the IPv4/UDP pair and the mark
++ * send4() gives it. */
++struct wg_fastpath_outer {
++	struct net_device *wg_dev;
++	struct net_device *dev;
++	__be32 saddr, daddr;
++	__be16 sport, dport;
++	u32 mark;
++};
++
++/* Whether the caller may send a frame sealed with @outer's header now: what
++ * the ordinary send's output and postrouting hooks would make of the packet,
++ * which the caller's frame does not cross, is the caller's to judge. Called
++ * in softirq for every packet before it is sealed, once @can_tx has accepted
++ * @outer->dev. *@cookie is the caller's own, one per header: zero when the
++ * header is built, and kept until the next, about a second later. */
++typedef bool (*wg_fastpath_may_send_t)(const struct wg_fastpath_outer *outer,
++				       unsigned long *cookie);
++
 +int wg_fastpath_seal(struct net_device *wg_dev, wg_fastpath_can_tx_t can_tx,
-+		     u8 *buf, unsigned int off, unsigned int len, unsigned int size,
++		     wg_fastpath_may_send_t may_send, u8 *buf, unsigned int off,
++		     unsigned int len, unsigned int size,
 +		     struct wg_fastpath_tx *tx);
 +
 +/* Hand @wg_dev an outer IPv4/UDP datagram addressed to its listen port, as
@@ -1350,6 +1504,16 @@ index 0000000000000..6ea1c98651d70
 + * IP header and UDP checksum already validated. Consumes @skb. The caller
 + * holds rcu_read_lock() and keeps @wg_dev registered across the call. */
 +void wg_fastpath_receive(struct net_device *wg_dev, struct sk_buff *skb);
++
++/* Whether an IPv4/UDP datagram from @remote:@rport to @local:@lport is one
++ * @wg_dev's socket takes from a peer now: the socket is bound to @lport, and
++ * a live peer's endpoint is @remote:@rport, sent to from @local or from no
++ * address chosen yet. For a caller steering such datagrams straight to the
++ * device (wg_fastpath_receive()), which has to stop once a peer, its
++ * endpoint or the listen port moves. The caller keeps @wg_dev registered
++ * across the call, in process or softirq context. */
++bool wg_fastpath_owns(struct net_device *wg_dev, __be32 local, __be16 lport,
++		      __be32 remote, __be16 rport);
 +
 +/* Decrypt every data message on the receiving CPU (true) or only small ones. */
 +void wg_fastpath_rx_inline(bool all);
@@ -1377,30 +1541,66 @@ index 0000000000000..6ea1c98651d70
 +
 +#endif /* _NET_WG_FASTPATH_H */
 diff --git a/net/netfilter/nf_flow_table_inet.c b/net/netfilter/nf_flow_table_inet.c
-index 4bdcc4f333391..e13311369e276 100644
+index 4bdcc4f333391..ec900574b2f42 100644
 --- a/net/netfilter/nf_flow_table_inet.c
 +++ b/net/netfilter/nf_flow_table_inet.c
-@@ -98,6 +98,24 @@ static struct nf_flowtable_type flowtable_ipv6 = {
+@@ -98,6 +98,60 @@ static struct nf_flowtable_type flowtable_ipv6 = {
  	.owner		= THIS_MODULE,
  };
  
-+/* The flowtable whose hook runs on @dev's ingress, for a driver that forwards
-+ * a packet it holds outside an skb (nf_flow_offload_ip_raw()). A table's
-+ * hook carries its nf_flowtable as priv. Caller holds rcu_read_lock(). */
++/* Whether @entry is a flowtable's hook, which carries its nf_flowtable as
++ * priv, rather than a netdev chain's. */
++static bool nf_flow_table_hook(const struct nf_hook_entry *entry)
++{
++	return entry->hook == nf_flow_offload_inet_hook ||
++	       entry->hook == nf_flow_offload_ip_hook;
++}
++
++/* The flowtable a packet @dev receives meets first, for a driver that
++ * forwards a packet it holds outside an skb (nf_flow_offload_ip_raw()) and so
++ * stands in for all __netif_receive_skb_core() runs before that table's hook.
++ * None while anything runs ahead of the hook in software, which the driver
++ * would skip: a generic XDP program, tc (a tcx program, or a clsact or
++ * ingress qdisc), or a netdev chain of a lower priority. Caller holds
++ * rcu_read_lock(). */
 +struct nf_flowtable *nf_flow_table_ingress(const struct net_device *dev)
++{
++#ifdef CONFIG_NETFILTER_INGRESS
++	const struct nf_hook_entries *e;
++
++	/* As the receive path asks, do_xdp_generic() and sch_handle_ingress()
++	 * running nothing without them. */
++	if (rcu_access_pointer(dev->xdp_prog))
++		return NULL;
++#ifdef CONFIG_NET_XGRESS
++	if (rcu_access_pointer(dev->tcx_ingress))
++		return NULL;
++#endif
++	e = rcu_dereference(dev->nf_hooks_ingress);
++	if (e && e->num_hook_entries && nf_flow_table_hook(&e->hooks[0]))
++		return e->hooks[0].priv;
++#endif
++	return NULL;
++}
++EXPORT_SYMBOL_GPL(nf_flow_table_ingress);
++
++/* Whether a netdev chain -- any hook but a flowtable's -- runs on what @dev
++ * receives, wherever it sits on the list: for a driver that takes packets off
++ * @dev past the stack, where a flowtable of its own always hooks @dev. Caller
++ * holds rcu_read_lock(). */
++bool nf_flow_table_ingress_chains(const struct net_device *dev)
 +{
 +#ifdef CONFIG_NETFILTER_INGRESS
 +	const struct nf_hook_entries *e = rcu_dereference(dev->nf_hooks_ingress);
 +	unsigned int i;
 +
 +	for (i = 0; e && i < e->num_hook_entries; i++)
-+		if (e->hooks[i].hook == nf_flow_offload_inet_hook ||
-+		    e->hooks[i].hook == nf_flow_offload_ip_hook)
-+			return e->hooks[i].priv;
++		if (!nf_flow_table_hook(&e->hooks[i]))
++			return true;
 +#endif
-+	return NULL;
++	return false;
 +}
-+EXPORT_SYMBOL_GPL(nf_flow_table_ingress);
++EXPORT_SYMBOL_GPL(nf_flow_table_ingress_chains);
 +
  static int __init nf_flow_inet_module_init(void)
  {

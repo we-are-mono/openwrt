@@ -705,13 +705,23 @@ struct qman_portal *qman_create_portal(
 	qm_isr_enable_write(__p, portal->irq_sources);
 	snprintf(portal->irqname, MAX_IRQNAME, IRQNAME, config->public_cfg.cpu);
 	qm_isr_inhibit(__p);
-	if (request_irq(config->public_cfg.irq, portal_isr, 0, portal->irqname,
-				portal)) {
+	/* The portal is its CPU's, and its interrupt must stay there. What
+	 * drives the portal outside the handler -- enqueues, management
+	 * commands, its interrupt sources -- excludes the handler by masking
+	 * that CPU's interrupts only (PORTAL_IRQ_LOCK); the handler issues a
+	 * management command of its own for a congestion state change, and
+	 * schedules the portal's NAPI where it runs. Moved to another CPU, it
+	 * races all of them. IRQF_NOBALANCING refuses a move through
+	 * /proc/irq/N/smp_affinity (irqbalance's), and the CPU hotplug
+	 * callbacks still move it while its CPU is offline. It also makes
+	 * irq_can_set_affinity() answer false, so the steer below is not
+	 * guarded by it. */
+	if (request_irq(config->public_cfg.irq, portal_isr, IRQF_NOBALANCING,
+			portal->irqname, portal)) {
 		pr_err("request_irq() failed\n");
 		goto fail_irq;
 	}
 	if ((config->public_cfg.cpu != -1) &&
-			irq_can_set_affinity(config->public_cfg.irq) &&
 			irq_set_affinity(config->public_cfg.irq,
 				cpumask_of(config->public_cfg.cpu))) {
 		pr_err("irq_set_affinity() failed\n");
@@ -3720,6 +3730,14 @@ int qman_ceetm_query_write_statistics(u16 cid, enum qm_dc_portal dcp_idx,
 }
 EXPORT_SYMBOL(qman_ceetm_query_write_statistics);
 
+/* Narrows without a word: a token rate's whole part is 11 bits (struct
+ * qm_ceetm_rate), so a rate of 2048 bytes or more per update period -- about
+ * 16.38 Gbit/s at the default CONFIG_QMAN_CEETM_UPDATE_PERIOD of 1000 ns --
+ * keeps only the low bits of its whole part. The shifts wrap further up:
+ * bps << 16 from 2^48, the second from PRES * 2^32 bps (over 10^13 there).
+ * A caller must bound the rate to the largest token rate first (cdx's
+ * ceetm_set_channel_rates() does, A485); the *_set_*_rate_bps() wrappers
+ * below have no caller. */
 int qman_ceetm_bps2tokenrate(u64 bps, struct qm_ceetm_rate *token_rate,
 							int rounding)
 {

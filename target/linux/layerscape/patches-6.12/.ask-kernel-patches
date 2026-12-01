@@ -1,9 +1,10 @@
-# ASK kernel patches synced from https://github.com/we-are-mono/ASK.git @ 5a40ecf8fc667d8986e152d440558bbf33658f5e
+# ASK kernel patches synced from https://github.com/we-are-mono/ASK.git @ 2349cdcd34b8bd9043fc9006c97f352ee930d84b
 010-ask-fast-path-core.patch
 040-ask-xfrm-ipsec-offload.patch
 080-wext-core-restore-ndo_do_ioctl.patch
 093-netlink-name-every-cb-mutex-class.patch
 094-qbman-kasan-sanitize-off.patch
+095-rtnetlink-rtnl-hold-time.patch
 108-xfrm-validate-xmit-einprogress.patch
 110-sdk-mainline-build-compat.patch
 120-emc2305-dt-fan-control.patch
@@ -14,7 +15,6 @@
 141-ask-flowtable-teardown-attribution.patch
 142-ask-flowtable-teardown-handback.patch
 143-ask-flowtable-tunnel-path.patch
-144-ask-flowtable-extend-ct-timeout.patch
 146-xfrm-packet-offload-mixed-family-child-route.patch
 147-netfilter-flowtable-attach-conntrack.patch
 148-netfilter-port-probe.patch
