@@ -1,0 +1,202 @@
+# Turn a released ASK tag into a Mono Gateway release, with one human approval.
+#
+#   ASK: git push tag mono-X.Y.Z
+#     -> ASK's notify-openwrt workflow sends repository_dispatch "ask-release"
+#   prepare  (no approval)
+#     1. scripts/mono-ask-bump.sh --commit <tag> on a fresh branch off mono
+#        (no-op if already pinned; skipped if the tag is not released for our line)
+#     2. push that branch as ask-release/<tag> - NOT mono: nothing reaches mono
+#        until approval
+#     3. scripts/mono-snapshot.sh -> the 25.12-SNAPSHOT channel on ASU, to test with
+#        `owut upgrade -V 25.12-SNAPSHOT` on a real box
+#     4. scripts/mono-release-notes.sh -> a DRAFT GitHub release "draft-<tag>" whose
+#        body is the proposed notes. Edit it in the GitHub UI before approving.
+#   release  (environment "production": waits for a required reviewer)
+#     5. mono = mono + the bump commit, then scripts/mono-update.sh stages the
+#        release, the draft's (edited) body becomes its RELEASE_NOTES.md, then
+#        sign -> publish (openwrt.mono.si + push + GitHub release, which fires
+#        discord-release.yml) -> publish-asu-feed.sh
+#
+# RUNS ONLY ON THE SELF-HOSTED BUILD RUNNER (label mono-build). The repo is public,
+# so this workflow has no pull_request trigger and must never get one. One-time setup
+# lives outside the repo, on the runner host:
+#   - the runner's .env sets MONO_CI_TREE (a dedicated clone, `git clone -o mono
+#     git@github.com:we-are-mono/openwrt.git` + `git remote add origin
+#     https://github.com/openwrt/openwrt.git`, built once by hand so staging_dir and
+#     build_dir are warm) and MONO_CI_ENV (a file exporting MONO_PUBLISH_DEST,
+#     MONO_PUBLISH_URL, MONO_SIGN_KEY and NTFY_URL, as the nightly wrapper's env does)
+#   - the runner runs as a user whose git ssh key + gh login can push to this repo
+#     and whose ssh reaches the ASU host (as for a manual release)
+#   - Claude Code logged in for that user (the notes draft runs `claude -p` on its
+#     subscription; no API key in GitHub)
+#   - environment "production" with required reviewers
+# The release step uses the host's gh login, not GITHUB_TOKEN: a release created
+# with GITHUB_TOKEN would not trigger discord-release.yml.
+
+name: ASK release -> image
+
+on:
+  repository_dispatch:
+    types: [ask-release]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Released ASK tag (e.g. mono-1.6.3)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ask-release
+  cancel-in-progress: false
+
+env:
+  ASK_TAG: ${{ github.event.client_payload.tag || inputs.tag }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  prepare:
+    name: Bump, snapshot, draft notes
+    runs-on: [self-hosted, mono-build]
+    timeout-minutes: 300
+    outputs:
+      release: ${{ steps.bump.outputs.release }}
+    steps:
+      - name: Validate input
+        run: |
+          set -euo pipefail
+          [[ "$ASK_TAG" =~ ^mono-[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+            || { echo "::error::not an ASK release tag: '$ASK_TAG'"; exit 1; }
+          : "${MONO_CI_TREE:?runner .env must set MONO_CI_TREE}"
+          : "${MONO_CI_ENV:?runner .env must set MONO_CI_ENV}"
+
+      - name: Bump ASK on ask-release/${{ env.ASK_TAG }}
+        id: bump
+        run: |
+          set -euo pipefail
+          cd "$MONO_CI_TREE"
+          git fetch --quiet --prune mono
+          git checkout --quiet -B "ask-release/$ASK_TAG" mono/mono
+          git reset --quiet --hard mono/mono
+          rc=0; scripts/mono-ask-bump.sh --commit "$ASK_TAG" || rc=$?
+          if [ "$rc" -eq 2 ]; then
+            echo "::notice::$ASK_TAG is not released for this tree's kernel line - nothing to do"
+            echo "release=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          if [ "$rc" -eq 3 ]; then
+            echo "::error::$ASK_TAG needs OpenWrt's kernel bumped first (see the log) - do that on mono, then re-run this workflow"
+          fi
+          [ "$rc" -eq 0 ] || exit "$rc"
+          if [ "$(git rev-parse HEAD)" = "$(git rev-parse mono/mono)" ]; then
+            echo "::notice::mono is already pinned to $ASK_TAG - nothing to do"
+            echo "release=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          git push --quiet --force mono "HEAD:refs/heads/ask-release/$ASK_TAG"
+          { echo '### Bump commit'; echo '```'; git log -1 --stat; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          echo "release=true" >> "$GITHUB_OUTPUT"
+
+      - name: Build + publish snapshot
+        if: steps.bump.outputs.release == 'true'
+        run: |
+          set -euo pipefail
+          cd "$MONO_CI_TREE"
+          set -a; . "$MONO_CI_ENV"; set +a
+          # A re-synced kernel series / SDK / DTS needs a fresh kernel prepare: the
+          # prepare stamp does not notice patch changes. A pin-only bump does not.
+          if git diff --name-only HEAD~1 -- target/linux/layerscape \
+               | grep -qv -e '/\.nxp-sdk-ref$' -e '/\.ask-kernel-patches$'; then
+            nix run . -- -c 'make target/linux/clean'
+          fi
+          flock /tmp/mono-update.lock scripts/mono-snapshot.sh
+
+      - name: Draft release notes
+        if: steps.bump.outputs.release == 'true'
+        run: |
+          set -euo pipefail
+          cd "$MONO_CI_TREE"
+          notes="$RUNNER_TEMP/RELEASE_NOTES.md"
+          scripts/mono-release-notes.sh "$notes"
+          gh release delete "draft-$ASK_TAG" --yes >/dev/null 2>&1 || true
+          url=$(gh release create "draft-$ASK_TAG" --draft --target mono \
+                  --title "DRAFT notes for $ASK_TAG (edit, then approve the run)" \
+                  --notes-file "$notes")
+          { echo '### Draft release notes'; echo "Edit before approving: $url"; echo
+            cat "$notes"; } >> "$GITHUB_STEP_SUMMARY"
+          set -a; . "$MONO_CI_ENV"; set +a
+          run="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          [ -z "${NTFY_URL:-}" ] || curl -fsS -m 15 -H "Title: $ASK_TAG snapshot is up" \
+            -H "Tags: package" -H "Click: $run" \
+            -d "Test: owut upgrade -V 25.12-SNAPSHOT. Notes draft: $url. Approve the run to ship." \
+            "$NTFY_URL" >/dev/null || true
+
+      - name: Alert on failure
+        if: failure()
+        run: |
+          set -a; . "$MONO_CI_ENV"; set +a
+          [ -z "${NTFY_URL:-}" ] || curl -fsS -m 15 -H "Priority: high" -H "Tags: rotating_light" \
+            -H "Title: $ASK_TAG snapshot FAILED" \
+            -d "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" "$NTFY_URL" >/dev/null || true
+
+  release:
+    name: Release (needs approval)
+    needs: prepare
+    if: needs.prepare.outputs.release == 'true'
+    runs-on: [self-hosted, mono-build]
+    environment: production
+    timeout-minutes: 240
+    steps:
+      - name: Put the bump on mono
+        run: |
+          set -euo pipefail
+          cd "$MONO_CI_TREE"
+          git fetch --quiet --prune mono
+          git checkout --quiet -B mono mono/mono
+          git reset --quiet --hard mono/mono
+          # mono may have moved since prepare; carry the one bump commit over then.
+          git merge --quiet --ff-only "mono/ask-release/$ASK_TAG" 2>/dev/null \
+            || git cherry-pick "mono/ask-release/$ASK_TAG"
+
+      - name: Build, sign, publish
+        run: |
+          set -euo pipefail
+          cd "$MONO_CI_TREE"
+          set -a; . "$MONO_CI_ENV"; set +a
+          notes=$(mktemp)
+          gh release view "draft-$ASK_TAG" --json body -q .body > "$notes"
+          [ -s "$notes" ] || { echo "::error::draft-$ASK_TAG has no notes"; exit 1; }
+          exec 9>/tmp/mono-update.lock; flock 9
+          # Stage only (no key in its env), so the reviewed notes go in before signing.
+          MONO_SIGN_KEY='' scripts/mono-update.sh
+          RELTAG=$(git tag --points-at HEAD -l 'mono-v*-r*' | head -1)
+          [ -n "$RELTAG" ] || { echo "::error::mono-update.sh staged no release"; exit 1; }
+          trap 'git tag -d "$RELTAG" >/dev/null 2>&1 || true' ERR
+          cp "$notes" "releases/$RELTAG/RELEASE_NOTES.md"
+          scripts/mono-sign-release.sh "$RELTAG"
+          scripts/mono-publish-release.sh "$RELTAG"
+          scripts/publish-asu-feed.sh
+          trap - ERR
+          echo "RELTAG=$RELTAG" >> "$GITHUB_ENV"
+          echo "### Shipped $RELTAG" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Clean up
+        run: |
+          set -euo pipefail
+          cd "$MONO_CI_TREE"
+          gh release delete "draft-$ASK_TAG" --yes || true
+          git push --quiet mono --delete "ask-release/$ASK_TAG" || true
+          set -a; . "$MONO_CI_ENV"; set +a
+          [ -z "${NTFY_URL:-}" ] || curl -fsS -m 15 -H "Title: Mono shipped $RELTAG" \
+            -H "Tags: package" -d "ASK $ASK_TAG" "$NTFY_URL" >/dev/null || true
+
+      - name: Alert on failure
+        if: failure()
+        run: |
+          set -a; . "$MONO_CI_ENV"; set +a
+          [ -z "${NTFY_URL:-}" ] || curl -fsS -m 15 -H "Priority: high" -H "Tags: rotating_light" \
+            -H "Title: $ASK_TAG release FAILED" \
+            -d "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" "$NTFY_URL" >/dev/null || true
