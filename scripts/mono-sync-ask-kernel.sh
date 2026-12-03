@@ -48,7 +48,7 @@ LINE=$(sed -n 's/^KERNEL_PATCHVER *:= *\([0-9.]*\).*/\1/p' target/linux/layersca
 # ASK is the single authoritative pin. The NXP SDK ref is READ from ASK's recipe
 # (NXP_SDK_SRCREV) below, never hand-maintained here.
 ASK_URL="https://github.com/we-are-mono/ASK.git"
-ASK_VERSION="2349cdcd34b8bd9043fc9006c97f352ee930d84b"
+ASK_VERSION="057169617cf94375f7f80d05001bf7fcdac46061"
 NXP_URL="https://github.com/nxp-qoriq/linux.git"
 
 # ASK hooks mono must FORWARD-PORT because OpenWrt is not stock mainline: on 6.12, 070

@@ -1,4 +1,4 @@
-# ASK kernel patches synced from https://github.com/we-are-mono/ASK.git @ 2349cdcd34b8bd9043fc9006c97f352ee930d84b
+# ASK kernel patches synced from https://github.com/we-are-mono/ASK.git @ 057169617cf94375f7f80d05001bf7fcdac46061
 010-ask-fast-path-core.patch
 040-ask-xfrm-ipsec-offload.patch
 080-wext-core-restore-ndo_do_ioctl.patch
